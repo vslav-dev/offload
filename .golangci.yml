@@ -1,0 +1,51 @@
+version: "2"
+
+# Correctness linters plus a selected set of style and modernization checks.
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - errorlint
+    - noctx
+    - nilerr
+    - durationcheck
+    - modernize
+    - intrange
+    - sloglint
+    - gocritic
+    - forcetypeassert
+    - unparam
+    - misspell
+    - unconvert
+    - usestdlibvars
+    - thelper
+    - tparallel
+    - copyloopvar
+
+  settings:
+    errcheck:
+      # Close on read-side handles: the error carries no data loss and `defer x.Close()` is the Go idiom. Close on writers stays checked.
+      exclude-functions:
+        - (io.ReadCloser).Close
+        - (*os.File).Close
+
+  exclusions:
+    rules:
+      # Tests: a failed assertion just fails the test, helpers take constant arguments by design, fake servers close bodies themselves.
+      - path: _test\.go
+        linters:
+          - noctx
+          - bodyclose
+          - forcetypeassert
+          - unparam
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
