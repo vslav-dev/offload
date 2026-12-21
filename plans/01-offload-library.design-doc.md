@@ -117,4 +117,4 @@ Decisions:
 - ✅ Tests: retain keeps then deletes, no re-ship across sweeps, Keep never deleted, one check per process start
 - ✅ README
 - ✅ `go vet`, `golangci-lint`, `go test -race` — clean
-- ⭕ Tag v0.2.0 (owner's word: push + tag)
+- ✅ Tag v0.2.0 (21.12.2026)
