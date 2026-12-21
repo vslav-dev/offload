@@ -2,6 +2,8 @@ package offload
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -52,6 +54,11 @@ type Options struct {
 
 // Offloader ships files one at a time in the background: the ones handed to Enqueue, and the ones
 // its sources list on start and on every sweep. A file that fails stays local and is retried by the next sweep.
+//
+// A shipped file that stays local (Keep, or younger than Retain) is remembered, so sweeps that list it
+// again do not ship it again; each sweep deletes the remembered files that have reached Retain.
+// The memory is per process: after a restart such a file is checked against the storage once more
+// (an identical stored copy is not uploaded again).
 type Offloader struct {
 	opts   Options
 	log    *slog.Logger
@@ -59,9 +66,10 @@ type Offloader struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu     sync.Mutex
-	queue  []Group
-	queued map[string]bool // local paths in the queue or being shipped
+	mu      sync.Mutex
+	queue   []Group
+	queued  map[string]bool // local paths in the queue or being shipped
+	shipped map[string]File // shipped files still kept locally, by local path
 }
 
 func New(opts Options) *Offloader {
@@ -72,7 +80,7 @@ func New(opts Options) *Offloader {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Offloader{opts: opts, log: log, wake: make(chan struct{}, 1), queued: map[string]bool{}}
+	return &Offloader{opts: opts, log: log, wake: make(chan struct{}, 1), queued: map[string]bool{}, shipped: map[string]File{}}
 }
 
 // Start runs the worker until Close. It sweeps the sources right away.
@@ -94,7 +102,7 @@ func (o *Offloader) Close() error {
 	return nil
 }
 
-// Enqueue adds a group to the queue. Files already queued are skipped. It never blocks.
+// Enqueue adds a group to the queue. Files already queued, or shipped and still kept, are skipped. It never blocks.
 func (o *Offloader) Enqueue(group ...File) {
 	if o.add(group) {
 		select {
@@ -112,11 +120,15 @@ func (o *Offloader) Pending() int {
 }
 
 func (o *Offloader) add(group Group) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	group = slices.DeleteFunc(slices.Clone(group), func(file File) bool {
+		_, done := o.shipped[file.Local]
+		return done
+	})
 	if len(group) == 0 {
 		return false
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
 	for _, file := range group {
 		if o.queued[file.Local] {
 			return false
@@ -148,6 +160,7 @@ func (o *Offloader) run(ctx context.Context) {
 }
 
 func (o *Offloader) sweep() {
+	o.expire(time.Now())
 	for _, source := range o.opts.Sources {
 		groups, err := source()
 		if err != nil {
@@ -193,8 +206,55 @@ func (o *Offloader) ship(ctx context.Context, group Group) {
 			}
 			return
 		}
+		o.remember(file)
 		o.log.Info("offload_shipped",
 			"file", file.Local, "remote", file.RemotePath(), "bytes", result.Bytes,
-			"uploaded", result.Uploaded, "kept", file.Keep, "duration", result.Duration.Round(time.Millisecond).String())
+			"uploaded", result.Uploaded, "kept", file.Keep, "retain", file.Retain.String(), "duration", result.Duration.Round(time.Millisecond).String())
+	}
+}
+
+// remember keeps a shipped file that is still local, so sweeps do not ship it again.
+func (o *Offloader) remember(file File) {
+	if !file.Keep && file.Retain <= 0 {
+		return
+	}
+	if _, err := os.Stat(file.Local); err != nil {
+		return
+	}
+	o.mu.Lock()
+	o.shipped[file.Local] = file
+	o.mu.Unlock()
+}
+
+// expire deletes the remembered files that have reached their Retain and forgets the ones gone.
+func (o *Offloader) expire(now time.Time) {
+	o.mu.Lock()
+	files := make([]File, 0, len(o.shipped))
+	for _, file := range o.shipped {
+		if !file.Keep {
+			files = append(files, file)
+		}
+	}
+	o.mu.Unlock()
+
+	for _, file := range files {
+		due, err := file.due(now)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			o.log.Error("offload_expire_failed", "file", file.Local, "error", err)
+			continue
+		case !due:
+			continue
+		default:
+			if err := os.Remove(file.Local); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				o.log.Error("offload_expire_failed", "file", file.Local, "error", err)
+				continue
+			}
+			o.log.Info("offload_expired", "file", file.Local, "retain", file.Retain.String())
+		}
+		o.mu.Lock()
+		delete(o.shipped, file.Local)
+		o.mu.Unlock()
 	}
 }

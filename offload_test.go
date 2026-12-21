@@ -74,6 +74,15 @@ func write(t *testing.T, path, content string) string {
 	return path
 }
 
+// age sets the file's modification time d into the past.
+func age(t *testing.T, path string, d time.Duration) {
+	t.Helper()
+	mtime := time.Now().Add(-d)
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
@@ -111,7 +120,9 @@ func TestSend(t *testing.T) {
 	tests := []struct {
 		name         string
 		keep         bool
-		preset       string // content already stored at the remote path
+		retain       time.Duration
+		age          time.Duration // how old the local file is
+		preset       string        // content already stored at the remote path
 		missing      bool
 		wantErr      error
 		wantUploaded bool
@@ -119,6 +130,8 @@ func TestSend(t *testing.T) {
 	}{
 		{name: "move", wantUploaded: true},
 		{name: "copy keeps the local file", keep: true, wantUploaded: true, wantLocal: true},
+		{name: "younger than retain stays", retain: time.Hour, age: time.Minute, wantUploaded: true, wantLocal: true},
+		{name: "older than retain goes", retain: time.Hour, age: 2 * time.Hour, wantUploaded: true},
 		{name: "identical already stored", preset: "data", wantLocal: false},
 		{name: "different already stored", preset: "other", wantErr: ErrMismatch, wantLocal: true},
 		{name: "local file gone", missing: true},
@@ -129,9 +142,10 @@ func TestSend(t *testing.T) {
 			local := filepath.Join(dir, "a.zip")
 			if !tt.missing {
 				write(t, local, "data")
+				age(t, local, tt.age)
 			}
 			mem := newMem()
-			file := File{Local: local, Remote: "disk:/b", Keep: tt.keep}
+			file := File{Local: local, Remote: "disk:/b", Keep: tt.keep, Retain: tt.retain}
 			if tt.preset != "" {
 				d, err := DigestFile(write(t, filepath.Join(dir, "preset"), tt.preset))
 				if err != nil {
@@ -285,4 +299,71 @@ func TestDirMissing(t *testing.T) {
 	if err != nil || len(groups) != 0 {
 		t.Fatalf("groups = %v, err = %v; want empty", groups, err)
 	}
+}
+
+func TestOffloaderRetainsThenExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		local := write(t, filepath.Join(dir, "day.parquet"), "d")
+		age(t, local, 0) // modification time on the test clock
+		manifest := write(t, filepath.Join(dir, "day.json"), "m")
+		mem := newMem()
+		day := Group{{Local: manifest, Remote: "disk:/m", Keep: true}, {Local: local, Remote: "disk:/d", Retain: time.Hour}}
+		o := New(Options{
+			Storage:    mem,
+			Sources:    []Source{func() ([]Group, error) { return []Group{day}, nil }},
+			SweepEvery: 10 * time.Minute,
+			Logger:     quiet,
+		})
+		o.Start()
+		defer func() { _ = o.Close() }()
+		synctest.Wait()
+		if !mem.has("disk:/d/day.parquet") || !exists(local) || !exists(manifest) {
+			t.Fatal("a file within its retention must be shipped and stay local")
+		}
+
+		time.Sleep(30 * time.Minute) // three sweeps list the same day again
+		synctest.Wait()
+		if got := mem.putCount(); got != 2 {
+			t.Fatalf("puts = %d, want 2: a shipped kept file must not be shipped again", got)
+		}
+		if !exists(local) {
+			t.Fatal("the file must stay until its retention ends")
+		}
+
+		time.Sleep(40 * time.Minute) // past one hour since the file was written
+		synctest.Wait()
+		if exists(local) {
+			t.Fatal("the file must be deleted once its retention ends")
+		}
+		if !exists(manifest) {
+			t.Fatal("a Keep file must never be deleted")
+		}
+		if got := mem.putCount(); got != 2 {
+			t.Fatalf("puts = %d, want 2", got)
+		}
+	})
+}
+
+func TestOffloaderRetainAfterRestartChecksOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local := write(t, filepath.Join(t.TempDir(), "day.parquet"), "d")
+		age(t, local, 0) // modification time on the test clock
+		mem := newMem()
+		file := File{Local: local, Remote: "disk:/d", Retain: time.Hour}
+		for range 2 { // two process lifetimes
+			o := New(Options{Storage: mem, Sources: []Source{func() ([]Group, error) { return []Group{{file}}, nil }}, Logger: quiet})
+			o.Start()
+			synctest.Wait()
+			if err := o.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := mem.putCount(); got != 2 {
+			t.Fatalf("puts = %d, want one check per process", got)
+		}
+		if !exists(local) {
+			t.Fatal("the file must stay within its retention")
+		}
+	})
 }

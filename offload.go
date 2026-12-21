@@ -60,9 +60,22 @@ type Storage interface {
 
 // File is one local file to ship.
 type File struct {
-	Local  string // path of a finished, never-again-written local file
-	Remote string // full remote folder, e.g. "disk:/backups/app"; the file keeps its name
-	Keep   bool   // copy only: leave the local file in place after the upload
+	Local  string        // path of a finished, never-again-written local file
+	Remote string        // full remote folder, e.g. "disk:/backups/app"; the file keeps its name
+	Keep   bool          // copy only: leave the local file in place after the upload, forever
+	Retain time.Duration // without Keep: once shipped, delete the local file only when it is this old (modification time)
+}
+
+// due reports whether a shipped file may be deleted now: Retain is zero or the file is at least Retain old.
+func (f File) due(now time.Time) (bool, error) {
+	if f.Retain <= 0 {
+		return true, nil
+	}
+	info, err := os.Stat(f.Local)
+	if err != nil {
+		return false, err
+	}
+	return !now.Before(info.ModTime().Add(f.Retain)), nil
 }
 
 // RemotePath is where the file lands: the remote folder plus the local file name.
@@ -79,7 +92,8 @@ type Result struct {
 	Err      error
 }
 
-// Send ships one file synchronously: digest, upload and check, then delete the local file unless Keep is set.
+// Send ships one file synchronously: digest, upload and check, then delete the local file unless Keep is set
+// or the file is younger than Retain (an Offloader deletes such a file later; see Options).
 // A local file that no longer exists is not an error (it was shipped earlier).
 func Send(ctx context.Context, storage Storage, file File) Result {
 	started := time.Now()
@@ -104,8 +118,14 @@ func Send(ctx context.Context, storage Storage, file File) Result {
 		return finish(fmt.Errorf("ship %s to %s: %w", file.Local, file.RemotePath(), err))
 	}
 	if !file.Keep {
-		if err := os.Remove(file.Local); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return finish(fmt.Errorf("remove shipped %s: %w", file.Local, err))
+		due, err := file.due(time.Now())
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return finish(fmt.Errorf("check age of shipped %s: %w", file.Local, err))
+		}
+		if due {
+			if err := os.Remove(file.Local); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return finish(fmt.Errorf("remove shipped %s: %w", file.Local, err))
+			}
 		}
 	}
 	return finish(nil)

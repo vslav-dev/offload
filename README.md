@@ -39,7 +39,7 @@ defer o.Close()
 o.Enqueue(offload.File{Local: zipPath, Remote: "disk:/backups/app-logs"})
 ```
 
-`Group` (several files passed to one `Enqueue`, or returned by a `Source`) ships in order and stops at the first failure: a manifest before its data files. `Keep: true` uploads a copy and leaves the local file.
+`Group` (several files passed to one `Enqueue`, or returned by a `Source`) ships in order and stops at the first failure: a manifest before its data files. `Keep: true` uploads a copy and leaves the local file. `Retain: 7 * 24 * time.Hour` ships the file now but deletes it locally only once it is that old (modification time): an Offloader remembers shipped files, does not ship them again on later sweeps, and deletes them on the first sweep after their retention ends.
 
 ## Yandex.Disk authorization
 

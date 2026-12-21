@@ -99,3 +99,22 @@ Decisions:
 - ✅ Yandex.Disk and S3 wired, config fields with defaults
 - ✅ Tests: moving upload not stalled, wait after body not stalled, stalled upload aborted and retried, failure position, seek reset
 - ✅ `go vet`, `golangci-lint`, `go test -race` — clean
+
+## Local retention after shipping (21.12.2026)
+
+Problem: a consumer needs recent shipped files on local disk for a while (readers on the same host), but `Keep` keeps them forever and a re-listing source re-ships them on every sweep.
+
+Decisions:
+- New `File.Retain` (duration). Without `Keep`: the file is shipped as usual, deleted locally only once its modification time is `Retain` old. Zero keeps the old behaviour (delete right after the check). `Keep` still means forever. Minor version, no API break.
+- Age by modification time, not by name: generic; a file is finished when shipped, so its mtime is its publish time.
+- Offloader remembers shipped files that stay local (`Keep` or `Retain`), per process. Sources listing them again (a group of manifest + data files) do not ship them again. A partly shipped group ships only its rest, order kept.
+- Expiry runs at the start of every sweep: no extra timer, granularity = sweep interval.
+- After a restart the memory is empty: each kept file is checked against the storage once (identical copy, no upload). Cost: one digest and one metadata call per kept file per start. A persistent marker was rejected: extra on-disk state for a once-per-start check.
+- `Send` alone (no Offloader) leaves a too-young file; deleting it later is the caller's job.
+
+- ✅ `File.Retain`, age check in `Send`
+- ✅ Offloader: memory of shipped kept files, skip on re-listing, expiry in sweeps
+- ✅ Tests: retain keeps then deletes, no re-ship across sweeps, Keep never deleted, one check per process start
+- ✅ README
+- ✅ `go vet`, `golangci-lint`, `go test -race` — clean
+- ⭕ Tag v0.2.0 (owner's word: push + tag)
